@@ -3,6 +3,7 @@ import unittest
 import json
 import asyncio
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
 
 
 MODULE_PATH = Path(__file__).parents[1] / "modules" / "enocean" / "module.py"
@@ -148,6 +149,49 @@ class FakeContext:
 
 
 class EnOceanDeviceManagementTests(unittest.IsolatedAsyncioTestCase):
+    async def test_optional_docker_port_preserves_explicit_serial_configuration(self):
+        host_port = "/run/shb-host/dev/serial/by-id/usb-EnOcean_USB300"
+        serial = Mock()
+        serial.Serial.side_effect = FileNotFoundError("Stick abgezogen")
+        cases = (
+            ({}, {"SHB_ENOCEAN_PORT": host_port}, host_port),
+            ({"serial_port": "/dev/enocean"}, {"SHB_ENOCEAN_PORT": host_port}, host_port),
+            ({"serial_port": "/dev/ttyUSB9"}, {"SHB_ENOCEAN_PORT": host_port}, "/dev/ttyUSB9"),
+            ({}, {}, "/dev/enocean"),
+        )
+        for configuration, environment, expected_port in cases:
+            with self.subTest(configuration=configuration, environment=environment):
+                adapter = enocean.EnOceanAdapter(configuration, FakeContext({"devices": {}}))
+                with patch.dict("os.environ", environment, clear=True), patch.dict("sys.modules", {"serial": serial}):
+                    with self.assertRaisesRegex(ConnectionError, "Stick abgezogen"):
+                        await adapter.start()
+                self.assertEqual(expected_port, serial.Serial.call_args.kwargs["port"])
+                self.assertIsNone(adapter.serial)
+
+    async def test_restored_virtual_direction_requires_matching_local_transmitter(self):
+        rocker = {"eep": "A5-3F-7F", "control_mode": "rps_direction", "tx_offset": 1,
+                  "values": {"shutter_command": 4}, "last_seen": 1}
+        context = FakeContext({"devices": {
+            "FF800001": rocker,
+            "FF800002": dict(rocker, control_mode=""),
+            "FF900001": dict(rocker),
+            "FF800003": dict(rocker, tx_offset=None),
+        }})
+        adapter = enocean.EnOceanAdapter({}, context)
+        self.addAsyncCleanup(adapter.stop)
+        serial = Mock()
+        adapter._read_base_id = Mock(return_value=0xFF800000)
+        adapter._reader_loop = AsyncMock()
+        with patch.dict("sys.modules", {"serial": serial}):
+            await adapter.start()
+        self.assertEqual([True, False, False, False], [row["command_only"] for row in context.published])
+        self.assertEqual([1, 1, 2, 2], [row["state"] for row in context.published])
+        self.assertTrue(all(row["state_estimated"] for row in context.published))
+        serial.Serial.return_value.write.assert_not_called()
+        await adapter._publish("FF800001", rocker)
+        self.assertTrue(context.published[-1]["command_only"])
+        self.assertTrue(context.published[-1]["state_estimated"])
+
     async def test_fj62_learning_sends_gfvs_telegram_and_publishes_shutter_control(self):
         class Serial:
             def __init__(self): self.writes = []
@@ -169,6 +213,8 @@ class EnOceanDeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(-60, adapter.devices["01020304"]["confirmation_rssi"])
         self.assertEqual(1, adapter._next_tx_offset())
         self.assertEqual(2004, node["profile"])
+        self.assertFalse(node["command_only"])
+        self.assertFalse(node["state_estimated"])
         direction = next(item for item in node["attributes"] if item["type"] == 135)
         self.assertTrue(direction["editable"])
 
@@ -236,6 +282,8 @@ class EnOceanDeviceManagementTests(unittest.IsolatedAsyncioTestCase):
 
         adapter.serial.writes.clear()
         await adapter.set_value(node["id"], direction["id"], 0)
+        self.assertTrue(context.published[-1]["command_only"])
+        self.assertTrue(context.published[-1]["state_estimated"])
         up = [enocean.ESP3StreamParser().feed(packet)[0][1][1] for packet in adapter.serial.writes]
         self.assertEqual([0x30, 0x00], up)
 

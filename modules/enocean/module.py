@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -23,6 +24,7 @@ COMMON_COMMAND_READ_ID_BASE = 0x08
 RORG_RPS = 0xF6
 RORG_1BS = 0xD5
 RORG_4BS = 0xA5
+DEFAULT_SERIAL_PORT = "/dev/enocean"
 
 
 def manifest():
@@ -43,10 +45,10 @@ def manifest():
                 "key": "serial_port",
                 "type": "text",
                 "title": "Serielle Schnittstelle",
-                "default": "/dev/enocean",
-                "placeholder": "/dev/enocean",
+                "default": DEFAULT_SERIAL_PORT,
+                "placeholder": DEFAULT_SERIAL_PORT,
                 "required": True,
-                "help": "Im Docker-Setup wird der stabile USB300-Gerätepfad als /dev/enocean eingebunden.",
+                "help": "Im Docker-Setup verwendet /dev/enocean den in .env gewählten USB300. Eigene Portpfade bleiben möglich.",
             },
             {
                 "key": "default_f6_eep",
@@ -146,9 +148,11 @@ class EnOceanAdapter:
         self.eep_overrides = parse_eep_overrides(configuration.get("eep_overrides", ""))
 
     async def start(self):
-        port = str(self.configuration.get("serial_port", "/dev/enocean")).strip()
+        port = str(self.configuration.get("serial_port", DEFAULT_SERIAL_PORT)).strip()
         if not port:
             raise ValueError("Serielle EnOcean-Schnittstelle fehlt")
+        if port == DEFAULT_SERIAL_PORT:
+            port = os.environ.get("SHB_ENOCEAN_PORT", "").strip() or port
         try:
             import serial
             self.serial = serial.Serial(port=port, baudrate=57600, bytesize=8, parity="N", stopbits=1, timeout=1)
@@ -168,7 +172,9 @@ class EnOceanAdapter:
                         device["values"] = decode_eep("A5-14-09", raw)
                         self.devices[sender_id] = device
                         migrated = True
-                await self._publish(sender_id, device)
+                # Restored values are never a new measurement. A virtual
+                # direction transmitter can still be available for commands.
+                await self._publish(sender_id, device, estimated=True)
             except Exception:
                 log.exception("Gespeichertes EnOcean-Gerät %s konnte nicht veröffentlicht werden", sender_id)
         if migrated:
@@ -359,7 +365,7 @@ class EnOceanAdapter:
         device["last_seen"] = time.time()
         self.devices[sender_id] = device
         self._save_state()
-        await self._publish(sender_id, device)
+        await self._publish(sender_id, device, estimated=True)
 
     def _read_base_id(self):
         """Read the USB300 base ID before the background reader owns the port."""
@@ -642,13 +648,23 @@ class EnOceanAdapter:
             "profiles": profile_catalog(),
         }
 
-    async def _publish(self, sender_id, device):
+    async def _publish(self, sender_id, device, *, estimated=False):
         node_id = self.context.stable_node_id(sender_id)
         values = device.get("values", {})
         now = float(device.get("last_seen") or time.time())
         eep = str(device.get("eep", "Unbekannt"))
         profile, image = node_presentation(eep)
         attributes = []
+        # A virtual direction rocker uses the local transmitter's ID. It
+        # cannot provide position feedback. Only advertise command readiness
+        # once the USB300 has confirmed the matching base ID after startup.
+        offset = device.get("tx_offset")
+        virtual = eep == "A5-3F-7F" and device.get("control_mode") == "rps_direction"
+        command_only = (
+            virtual and self.serial is not None and self.base_id is not None
+            and type(offset) is int and 0 <= offset < 128
+            and sender_id == self._sender_id_for_offset(offset)
+        )
 
         def add(offset, kind, name, value, unit="", data=None, instance=None):
             item = {
@@ -719,9 +735,11 @@ class EnOceanAdapter:
         await self.context.publish_node({
             "id": node_id,
             "integration_source": "server",
+            "state_estimated": estimated or virtual,
+            "command_only": command_only,
             "name": device.get("name") or default_name(eep, sender_id),
             "note": f"Server · EnOcean · {sender_id} · EEP {eep}",
-            "state": 1,
+            "state": 2 if virtual and not command_only else 1,
             "profile": profile,
             "protocol": 3,
             "cube_type": 3,

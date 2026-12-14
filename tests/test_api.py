@@ -21,6 +21,48 @@ from server.main import SETUP_SESSION_COOKIE, app, setup_app
 
 
 class APITests(unittest.TestCase):
+    def test_mqtt_settings_require_admin_and_return_saved_configuration(self):
+        import tempfile
+        from server.database import Database
+        from server.runtime import Runtime
+
+        with tempfile.TemporaryDirectory() as folder:
+            isolated = Database(folder)
+            try:
+                with patch.object(main, "ENV_API_TOKEN", "mqtt-admin"), \
+                        patch.object(main, "runtime", Runtime(isolated, main.registry)):
+                    client = TestClient(app)
+                    self.addCleanup(client.close)
+                    path = "/api/v1/mqtt"
+                    headers = {"Authorization": "Bearer mqtt-admin"}
+                    self.assertEqual(401, client.get(path).status_code)
+                    self.assertEqual(401, client.put(path, json={}).status_code)
+                    status = client.get(path, headers=headers).json()
+                    self.assertFalse(status["connected"])
+                    self.assertEqual([], status["devices"])
+                    config = status["configuration"]
+                    self.assertEqual(1883, config["port"])
+                    self.assertFalse(config["enabled"])
+                    self.assertEqual(400, client.put(path, headers=headers, json=dict(config, enabled=True)).status_code)
+                    config["host"] = "homee.local"
+                    self.assertEqual(200, client.put(path, headers=headers, json=config).status_code)
+                    self.assertEqual(config, client.get(path, headers=headers).json()["configuration"])
+                    discovery = path + "/devices/42/discovery"
+                    self.assertEqual(401, client.get(discovery).status_code)
+                    self.assertEqual(401, client.post(discovery).status_code)
+                    self.assertEqual(404, client.get(discovery, headers=headers).status_code)
+                    self.assertEqual(409, client.post(discovery, headers=headers).status_code)
+                    foreign = dict(headers, Origin="http://foreign.local")
+                    self.assertEqual(403, client.post(discovery, headers=foreign).status_code)
+                    with patch.object(main.runtime.mqtt, "republish", return_value={"node_id": 42}) as resend:
+                        res = client.post(discovery, headers=headers, json={"topic": "other", "payload": "OPEN"})
+                        self.assertEqual(200, res.status_code)
+                        self.assertEqual("no-store", res.headers["cache-control"])
+                        self.assertEqual({"node_id": 42}, res.json())
+                        resend.assert_awaited_once_with(42)
+            finally:
+                isolated._connection.close()
+
     def test_native_homeegram_routes_mounted_with_admin_auth(self):
         # No lifespan or real adapter is started. Reaching 404 after successful
         # authentication verifies the router is mounted on the actual app.
@@ -361,7 +403,8 @@ class APITests(unittest.TestCase):
             self.assertIn("EnOcean-Geräte", enocean_page.text)
             self.assertIn("Eltako FT55", enocean_page.text)
             self.assertIn("Rauchmelder", enocean_page.text)
-            self.assertIn("Der erste neue Sender", enocean_page.text)
+            self.assertIn('id="learningProfileSelect"', enocean_page.text)
+            self.assertIn('id="learningInstructionSteps"', enocean_page.text)
             self.assertIn("Anlernen starten", enocean_page.text)
             custom_profile = {
                 "id": "test.custom-meter.v1", "manufacturer": "Test", "model": "Zähler",

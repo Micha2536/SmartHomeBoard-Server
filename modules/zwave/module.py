@@ -308,12 +308,13 @@ class ZWaveAdapter:
         published_id = self.context.stable_node_id(f"node-{node.node_id}")
         self.node_by_published_id[published_id] = node
         attributes = []
+        cover = _is_cover_node(node)
         self.attribute_values = {key: val for key, val in self.attribute_values.items() if key[0] != published_id}
         for current, command in _presentable_values(node):
             identity = current.value_id
             offset = self._offset_for(node.node_id, identity)
             attribute_id = self.context.attribute_id(published_id, offset)
-            attribute = _attribute_from_value(published_id, attribute_id, current, command)
+            attribute = _attribute_from_value(published_id, attribute_id, current, command, cover=cover)
             if not attribute:
                 continue
             attributes.append(attribute)
@@ -383,16 +384,18 @@ def _is_presentable(value):
     return metadata.type not in {"buffer", "any"} and not isinstance(raw, (dict, list, bytes, bytearray))
 
 
-def _attribute_from_value(node_id, attribute_id, value, command):
+def _attribute_from_value(node_id, attribute_id, value, command, *, cover=False):
     raw = value.value
     metadata = value.metadata
     label = _value_label(value)
     unit = str(metadata.unit or "")
     states = _numeric_states(metadata.states)
     numeric = _numeric(raw)
-    attribute_type = _attribute_type(value.command_class, label, unit, raw)
+    attribute_type = _attribute_type(value.command_class, label, unit, raw,
+                                     cover=cover and value.property_ in ("currentValue", "targetValue"))
     item = {
         "id": attribute_id, "node_id": node_id, "type": attribute_type,
+        "command_class": value.command_class, "zwave_property": str(value.property_),
         "instance": (value.endpoint or 0) + 1, "name": label, "unit": unit,
         "current_value": numeric if numeric is not None else 0,
         "editable": command is not None, "last_changed": time.time(),
@@ -400,7 +403,13 @@ def _attribute_from_value(node_id, attribute_id, value, command):
     if command is not None:
         target_numeric = _numeric(command.value)
         item["target_value"] = target_numeric if target_numeric is not None else item["current_value"]
-    if states:
+    if attribute_type == 15 and value.command_class == 38 and value.property_ == "currentValue":
+        # 0..99 is the normal lift range. 255 means "restore previous value".
+        maximum = metadata.max if metadata.max in (99, 100) else 99
+        item.update(minimum=0, maximum=maximum, step_value=1)
+        if numeric is None or not 0 <= numeric <= maximum:
+            item["current_value"] = None
+    elif states:
         selected = next((text for number, text in states if numeric is not None and abs(number - numeric) < 0.000001), str(raw or ""))
         item["unit"] = "choice"
         item["data"] = json.dumps({"label": selected, "options": [{"value": number, "label": text} for number, text in states]}, ensure_ascii=False, separators=(",", ":"))
@@ -464,8 +473,30 @@ def _command_value(value, incoming):
     return incoming
 
 
-def _attribute_type(command_class, label, unit, raw):
+_COVER_LABEL = re.compile(
+    r"\b(?:window[ _-]?covering|roller[ _-]?shutter|shutter|blind|shade|curtain|jalousie|rollo|rol{2,3}[aä]den|markise|motor control class)",
+    re.IGNORECASE,
+)
+
+
+def _is_cover_node(node):
+    # CC38 alone cannot distinguish a motor from a dimmer. Use device
+    # metadata from Z-Wave JS, never the user-assigned room/device name.
+    config = getattr(node, "device_config", None)
+    specific = getattr(getattr(node, "device_class", None), "specific", None)
+    labels = (getattr(specific, "label", ""), getattr(node, "label", ""),
+              getattr(config, "label", ""), getattr(config, "description", ""))
+    return any(_COVER_LABEL.search(str(label)) for label in labels)
+
+
+def _attribute_type(command_class, label, unit, raw, *, cover=False):
     text = f"{label} {unit}".casefold()
+    if command_class == 38:
+        if any(word in text for word in ("slat", "tilt", "lamelle")):
+            return 213
+        if any(word in text for word in ("dimm", "bright", "helligkeit")):
+            return 2
+        return 15 if cover or _COVER_LABEL.search(text) or "position" in text or "cover" in text else 2
     if command_class == 128 or "batter" in text: return 8
     if "zieltemperatur" in text or "setpoint" in text: return 6
     if "temperatur" in text or "temperature" in text or unit in ("°C", "°F"): return 5
@@ -482,7 +513,6 @@ def _attribute_type(command_class, label, unit, raw):
     if unit == "A": return 193
     if command_class == 98 or "lock" in text or "schloss" in text: return 232
     if "tamper" in text or "manipulation" in text: return 30
-    if command_class == 38: return 15 if any(word in text for word in ("position", "cover", "blind", "shutter")) else 2
     if command_class == 37 or isinstance(raw, bool): return 1
     return 213
 

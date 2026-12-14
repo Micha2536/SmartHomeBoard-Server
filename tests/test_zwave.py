@@ -2,6 +2,8 @@ import importlib.util
 import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 
 MODULE_PATH = Path(__file__).parents[1] / "modules" / "zwave" / "module.py"
@@ -161,6 +163,39 @@ class ZWaveTests(unittest.IsolatedAsyncioTestCase):
         contact = MODULE._attribute_type(48, "Window contact", "", False)
         self.assertEqual(25, motion)
         self.assertEqual(14, contact)
+
+    def test_multilevel_lift_is_distinct_from_contact_dimmer_and_tilt(self):
+        for label in ("Window covering position", "Rollladen", "Jalousie", "Blind position"):
+            self.assertEqual(15, MODULE._attribute_type(38, label, "%", 30))
+        self.assertEqual(2, MODULE._attribute_type(38, "Current value", "%", 30))
+        self.assertEqual(2, MODULE._attribute_type(38, "Brightness", "%", 30, cover=True))
+        self.assertEqual(213, MODULE._attribute_type(38, "Blind slat tilt", "%", 30, cover=True))
+        self.assertEqual(14, MODULE._attribute_type(48, "Window contact", "", False, cover=True))
+        self.assertEqual(213, MODULE._attribute_type(106, "Position", "%", 30))
+
+    async def test_multilevel_cover_uses_device_metadata_and_existing_write_target(self):
+        context = FakeContext()
+        adapter = MODULE.ZWaveAdapter({}, context)
+        current = FakeValue("current", 38, "currentValue", 42, FakeMetadata("Current value", maximum=255))
+        target = FakeValue("target", 38, "targetValue", 90, FakeMetadata("Target value", writeable=True))
+        node = FakeNode([target, current])
+        node.async_set_value = AsyncMock()
+        node.name = "Licht neben dem Rollladen"
+        await adapter._publish_node(node)
+        self.assertEqual(2, context.saved[-1]["attributes"][0]["type"])
+        node.device_class = SimpleNamespace(specific=SimpleNamespace(label="Motor Control Class A"))
+        await adapter._publish_node(node)
+        position, = context.saved[-1]["attributes"]
+        self.assertEqual((15, 42, 99), (position["type"], position["current_value"], position["maximum"]))
+        await adapter.set_value(context.saved[-1]["id"], position["id"], 75)
+        node.async_set_value.assert_awaited_once_with(target, 75)
+        node.device_class = None
+        node.device_config = SimpleNamespace(description="Roller Shutter 3")
+        current.value = 255
+        await adapter._publish_node(node)
+        position, = context.saved[-1]["attributes"]
+        self.assertEqual(15, position["type"])
+        self.assertIsNone(position["current_value"])
 
     def test_controller_state_resets_finished_inclusion(self):
         self.assertEqual("Anlernmodus aktiv", MODULE._inclusion_state_status(1))

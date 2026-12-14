@@ -254,6 +254,7 @@ class MotionBlindsAdapter:
         now, base = time.time(), self.context.attribute_id(node_id, 0)
         attributes = [
             {"id": base + 1, "node_id": node_id, "type": 15, "instance": 1, "name": "Position", "unit": "%",
+             "value_unconfirmed": data.get("currentPosition") is None and data.get("position") is None,
              "current_value": position, "target_value": position, "editable": True, "minimum": 0,
              "maximum": 100, "step_value": 1, "last_changed": now},
             {"id": base + 2, "node_id": node_id, "type": 135, "instance": 1, "name": "Richtung", "unit": "",

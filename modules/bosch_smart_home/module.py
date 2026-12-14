@@ -385,7 +385,7 @@ _DESCRIPTORS = {
     ("PowerMeter", "energyConsumption"): ("Energie", 4, "kWh", False, 0, 0, 0, None),
     ("MultiLevelSwitch", "level"): ("Helligkeit", 15, "%", True, 0, 100, 1, "number"),
     ("ShutterControl", "level"): ("Position", 15, "%", True, 0, 100, 1, "fraction_percent"),
-    ("ShutterControl", "operationState"): ("Bewegung", 135, "text", False, 0, 0, 0, None),
+    ("ShutterControl", "operationState"): ("Bewegung", 135, "text", False, 0, 0, 0, "shutter_state"),
     ("ValveTappet", "position"): ("Ventilöffnung", 17, "%", False, 0, 0, 0, None),
     ("LatestMotion", "latestMotionDetected"): ("Letzte Bewegung", 25, "text", False, 0, 0, 0, None),
     ("WaterLeakageSensor", "state"): ("Wasseralarm", 13, "text", False, 0, 0, 0, None),
@@ -404,6 +404,7 @@ _LABELS = {
     "GOOD": "Gut", "MEDIUM": "Mittel", "BAD": "Schlecht", "UNKNOWN": "Unbekannt",
     "NO_LEAKAGE": "Trocken", "LEAKAGE_DETECTED": "Wasser erkannt", "AVAILABLE": "Verfügbar",
     "STOPPED": "Gestoppt", "MOVING": "Bewegt sich", "CALIBRATING": "Kalibrierung",
+    "OPENING": "Öffnet", "CLOSING": "Schließt",
 }
 
 
@@ -420,6 +421,18 @@ def _descriptor(service, key, value):
 
 
 def _display_value(value, descriptor):
+    if descriptor[7] == "fraction_percent":
+        # Shutter Control I reports a decimal string, II reports a number.
+        try:
+            level = float(value)
+        except (ValueError, TypeError, OverflowError):
+            return None, "Unbekannt"
+        if isinstance(value, bool) or not 0 <= level <= 1:
+            return None, "Unbekannt"
+        return round(level * 100, 1), None
+    if descriptor[7] == "shutter_state":
+        state = str(value).upper()
+        return {"STOPPED": 2, "OPENING": 3, "CLOSING": 4}.get(state), _LABELS.get(state, "Unbekannt")
     if descriptor[7] == "operation_mode":
         selected = 0 if str(value).upper() == "AUTOMATIC" else 1
         label = "Automatisch" if selected == 0 else "Manuell"
@@ -433,8 +446,6 @@ def _display_value(value, descriptor):
     if isinstance(value, bool):
         return (1 if value else 0), None
     if isinstance(value, (int, float)):
-        if descriptor[7] == "fraction_percent":
-            return round(float(value) * 100, 1), None
         return value, None
     text = _LABELS.get(str(value), str(value).replace("_", " ").title())
     if descriptor[7] in ("on_off", "enabled_disabled"):

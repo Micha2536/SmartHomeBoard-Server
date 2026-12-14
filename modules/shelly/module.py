@@ -141,6 +141,7 @@ class ShellyAdapter:
         self.learning_task = None
         self.learning = None
         self.last_blu_events = {}
+        self._blu_reported = {}  # Fields actually received since this adapter started.
         self.attribute_controls = {}
         state = context.load_state({}) or {}
         self.learned_blu = state.get("blu_devices", {}) if isinstance(state.get("blu_devices", {}), dict) else {}
@@ -257,6 +258,7 @@ class ShellyAdapter:
                 )
                 self.learned_blu.pop(mac, None)
                 self.blu_values.pop(mac, None)
+                self._blu_reported.pop(mac, None)
                 self.context.save_secret(_blu_secret_name(mac), "")
                 self._save_state()
                 return
@@ -328,6 +330,7 @@ class ShellyAdapter:
             )
             self.learned_blu.pop(mac, None)
             self.blu_values.pop(mac, None)
+            self._blu_reported.pop(mac, None)
             self.context.save_secret(_blu_secret_name(mac), "")
             self._save_state()
             await self.context.remove_node(node_id)
@@ -343,8 +346,14 @@ class ShellyAdapter:
             params["on"] = float(value) >= 0.5
             method = f"{control['namespace']}.Set"
         elif control["field"] == "current_pos":
-            params["pos"] = max(0, min(100, round(float(value))))
+            if not _valid_cover_position(value):
+                raise ValueError("Die Rollladenposition muss zwischen 0 und 100 liegen")
+            params["pos"] = round(value)
             method = "Cover.GoToPosition"
+        elif control["field"] == "direction":
+            if type(value) not in (int, float) or value not in (0, 1, 2):
+                raise ValueError("Der Rollladenbefehl muss Öffnen, Schließen oder Stopp sein")
+            method = {0: "Cover.Open", 1: "Cover.Close", 2: "Cover.Stop"}[value]
         elif control["field"] == "brightness":
             params["brightness"] = max(0, min(100, round(float(value))))
             method = "Light.Set"
@@ -595,6 +604,11 @@ class ShellyAdapter:
         values = self.blu_values.setdefault(mac, {})
         stamp = time.time()
         values["rssi"] = {"value": rssi, "ts": stamp}
+        reported = self._blu_reported.setdefault(mac, set())
+        if rssi != -999:
+            reported.add("rssi")
+        else:
+            reported.discard("rssi")
         for obj_id, value in decoded["values"].items():
             if obj_id == 0:
                 continue
@@ -602,6 +616,7 @@ class ShellyAdapter:
                 values["event:0"] = {"value": _bthome_button_event(value), "ts": stamp}
             else:
                 values[f"obj:{obj_id}:0"] = {"value": value, "ts": stamp}
+                reported.add(f"obj:{obj_id}:0")
         self._save_state()
         await self._publish_blu(mac)
 
@@ -673,6 +688,10 @@ class ShellyAdapter:
                             self.context.report_connection(
                                 f"shelly:{device_id}", state="Verbunden", error="", message_received=True,
                             )
+                            # The response to our initial GetStatus is a snapshot,
+                            # not a NotifyStatus. Include changes during downtime.
+                            if isinstance(message.get("result"), dict):
+                                message = {"method": "NotifyFullStatus", "params": message["result"]}
                         else:
                             self.context.report_connection(f"shelly:{device_id}", message_received=True)
                         await self._handle_websocket_message(device_id, message)
@@ -700,6 +719,10 @@ class ShellyAdapter:
                     self.ws_connections.pop(device_id, None)
                 if device_id in self.gateways:
                     self.gateways[device_id]["ws_connected"] = False
+                    try:
+                        await self._publish_gateway(self.gateways[device_id], online=False)
+                    except Exception:
+                        log.exception("Shelly %s konnte den Offline-Status nicht melden", device_id)
                 detail = str(error)
                 if close_code is not None:
                     detail = f"Code {close_code}" + (f" · {close_reason}" if close_reason else "")
@@ -740,6 +763,12 @@ class ShellyAdapter:
             for key, value in updates.items():
                 if isinstance(value, dict):
                     current = gateway["status"].setdefault(key, {})
+                    if key.startswith("cover:"):
+                        # A full snapshot replaces old calibration and position information.
+                        if method == "NotifyFullStatus":
+                            current = {}
+                        if value.get("pos_control") is False:
+                            value = {**value, "current_pos": None}
                     gateway["status"][key] = _deep_merge(current, value)
                     if key.startswith("bthome") and key not in gateway.get("blu_components", {}):
                         with contextlib.suppress(Exception):
@@ -806,12 +835,14 @@ class ShellyAdapter:
             for key in ("battery", "rssi", "fw_ver"):
                 if status.get(key) is not None:
                     values[key] = {"value": status[key], "ts": status.get("last_update_ts", time.time())}
+                    self._blu_reported.setdefault(mac, set()).add(key)
         else:
             obj_id = mapping.get("obj_id")
             idx = mapping.get("idx", 0)
             value = status.get("value", status.get("current_value"))
             if value is not None:
                 values[f"obj:{obj_id}:{idx}"] = {"value": value, "ts": status.get("last_update_ts", time.time())}
+                self._blu_reported.setdefault(mac, set()).add(f"obj:{obj_id}:{idx}")
         self._save_state()
         await self._publish_blu(mac)
 
@@ -1003,7 +1034,7 @@ class ShellyAdapter:
             "ws_messages": list(reversed(self.ws_diagnostics[-20:])),
         }
 
-    async def _publish_gateway(self, gateway):
+    async def _publish_gateway(self, gateway, *, online=True):
         info = gateway["info"]
         mac = _mac(info.get("mac")) or str(info.get("id") or gateway["host"])
         node_id = self.context.stable_node_id(f"shelly:{mac}")
@@ -1027,21 +1058,29 @@ class ShellyAdapter:
                 external = f"shelly:{mac}:{component}:{field}"
                 attribute_id = self._attribute_id(node_id, external)
                 item = {"id": attribute_id, "node_id": node_id, "type": attribute_type,
+                        "shelly_component": component, "shelly_field": field,
                         "name": f"{title} · {data or _field_title(field)}", "unit": unit,
                         "current_value": _value_number(value), "editable": editable,
                         "last_changed": float(_number(status.get("last_updated_ts")) or now)}
                 if isinstance(value, str) or data:
                     item["data"] = str(value) if isinstance(value, str) else str(data)
+                if field == "direction":
+                    item["name"] = "Richtung"
+                    item["data"] = str(status.get("state") or "").lower()
+                if field == "current_pos" and value is None:
+                    item["current_value"] = None
+                    item["value_unconfirmed"] = True
                 if editable:
-                    item["target_value"] = _value_number(value)
-                    item["minimum"], item["maximum"], item["step_value"] = (0, 100, 1) if field in ("current_pos", "brightness") else (0, 1, 1)
+                    item["target_value"] = 2 if field == "direction" else item["current_value"]
+                    maximum = {"current_pos": 100, "brightness": 100, "direction": 2}.get(field, 1)
+                    item.update(minimum=0, maximum=maximum, step_value=1)
                     self.attribute_controls[attribute_id] = {"node_id": node_id, "host": gateway["host"],
                         "namespace": kind.capitalize(), "component_id": int(_number(id_text)), "field": field}
                 attributes.append(item)
         await self.context.publish_node({
             "id": node_id, "name": self._gateway_name(gateway),
             "note": f"Server · Shelly Gen{int(_number(info.get('gen')))} · {info.get('model', '')} · {gateway['host']} · {mac}",
-            "state": 1, "profile": 0, "protocol": 20, "image": _gateway_icon(statuses),
+            "state": 1 if online else 2, "profile": 0, "protocol": 20, "image": _gateway_icon(statuses),
             "state_changed": now, "attributes": attributes,
         })
 
@@ -1058,14 +1097,19 @@ class ShellyAdapter:
             return
         now = time.time()
         values = self.blu_values.get(mac, {})
+        reported = self._blu_reported.get(mac, set())
         attributes = []
         objects = list(BLU_TEMPLATES.get(device.get("template"), BLU_TEMPLATES["generic"])["objects"])
         for obj_id in objects:
             label, attribute_type, unit = BTHOME_OBJECTS.get(obj_id, (f"BTHome Objekt {obj_id}", 222, ""))
-            entry = values.get(f"obj:{obj_id}:0", values.get("battery") if obj_id == 1 else {})
+            field = f"obj:{obj_id}:0"
+            if obj_id == 1 and (field not in values or ("battery" in reported and field not in reported)):
+                field = "battery"
+            entry = values.get(field, {})
             value = entry.get("value", 0) if isinstance(entry, dict) else 0
             attributes.append({"id": self._attribute_id(node_id, f"bthome:{mac}:obj:{obj_id}:0"),
                 "node_id": node_id, "type": attribute_type, "name": label, "unit": unit,
+                "value_unconfirmed": field not in reported,
                 "current_value": _value_number(value), "editable": False,
                 "last_changed": float(_number(entry.get("ts")) or now) if isinstance(entry, dict) else now})
         for key, entry in sorted(values.items()):
@@ -1079,9 +1123,11 @@ class ShellyAdapter:
         rssi = values.get("rssi", {})
         attributes.append({"id": self._attribute_id(node_id, f"bthome:{mac}:rssi"), "node_id": node_id,
             "type": 33, "name": "Empfangsstärke", "unit": "dBm",
+            "value_unconfirmed": "rssi" not in reported,
             "current_value": _value_number(rssi.get("value", 0) if isinstance(rssi, dict) else 0),
             "editable": False, "last_changed": now})
         await self.context.publish_node({"id": node_id, "name": device.get("name") or mac,
+            "state_estimated": not reported,
             "note": f"Server · Shelly BLU/BTHome · {mac} · gateway-unabhängig", "state": 1,
             "profile": 0, "protocol": 20, "image": _blu_icon(device.get("template")),
             "state_changed": now, "attributes": attributes})
@@ -1124,6 +1170,10 @@ class ShellyAdapter:
                                  "gateway_nodes": self.gateway_nodes})
 
 
+def _valid_cover_position(value):
+    return type(value) in (int, float) and 0 <= value <= 100
+
+
 def _component_values(kind, status):
     result = []
     if kind in ("switch", "light"):
@@ -1135,9 +1185,15 @@ def _component_values(kind, status):
         total = (status.get("aenergy") or {}).get("total") if isinstance(status.get("aenergy"), dict) else None
         if total is not None: result.append(("energy", float(total) / 1000, 4, "kWh", False, None))
     elif kind == "cover":
-        if "current_pos" in status: result.append(("current_pos", status["current_pos"], 14, "%", True, None))
+        position = status.get("current_pos")
+        # Older firmware omits pos_control. Only a valid reading then implies
+        # calibration. An explicit false invalidates even a cached reading.
+        if status.get("pos_control", _valid_cover_position(position)) is True:
+            result.append(("current_pos", position if _valid_cover_position(position) else None, 14, "%", True, None))
         if "apower" in status: result.append(("apower", status["apower"], 3, "W", False, None))
         if "state" in status: result.append(("state", status["state"], 213, "text", False, "Betriebszustand"))
+        direction = {"opening": 3, "closing": 4}.get(str(status.get("state") or "").lower(), 2)
+        result.append(("direction", direction, 135, "", True, None))
     elif kind == "input":
         if "state" in status and status["state"] is not None: result.append(("state", status["state"], 11, "", False, None))
         for field, unit in (("percent", "%"), ("xpercent", "%"), ("counts", ""), ("freq", "Hz")):

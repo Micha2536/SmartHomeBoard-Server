@@ -1,6 +1,6 @@
 # Lizenzumfang und Drittanbieterhinweise
 
-Stand: 25. Oktober 2026; direkte Python-Abhängigkeiten aus `requirements.txt` der Serverversion 0.20.26.
+Stand 13. Dezember 2026 für die direkten Python-Abhängigkeiten der Serverversion 0.20.27.
 
 ## Eigener Projektcode
 
@@ -27,6 +27,8 @@ Die folgenden Angaben wurden gegen die Paketmetadaten bzw. mitgelieferten Lizenz
 | [gTTS](https://github.com/pndurette/gTTS) | 2.5.4 | MIT |
 | [Mutagen](https://github.com/quodlibet/mutagen/tree/release-1.48.1) | 1.48.1 | GPL-2.0-or-later |
 | [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) | 1.30.0 | MIT |
+| [aiomqtt](https://github.com/empicano/aiomqtt) | 2.5.0 | BSD-3-Clause |
+| [Eclipse Paho MQTT](https://github.com/eclipse-paho/paho.mqtt.python) | 2.1.0 | EPL-2.0 OR BSD-3-Clause |
 
 **Besonders zu beachten:** Das Sonos-Modul importiert Mutagen zum Ermitteln der MP3-Dauer. Mutagen steht unter [GPL Version 2 oder später](https://github.com/quodlibet/mutagen/blob/release-1.48.1/COPYING). Die MIT-Erklärung für eigenen Code macht das kombinierte Serverpaket daher nicht zu einer ausschließlich MIT-lizenzierten Distribution. Bei einer Weitergabe müssen auch die auf die Kombination anwendbaren GPL-Pflichten, Lizenztexte und Quellcodeanforderungen berücksichtigt werden.
 

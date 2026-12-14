@@ -1,0 +1,10 @@
+services:
+  smarthomeboard-server:
+    environment:
+      SHB_ENOCEAN_PORT: "${ENOCEAN_DEVICE:+/run/shb-host}${ENOCEAN_DEVICE:-}"
+    volumes:
+      # Die relativen by-id-Links und ihre ttyUSB-Ziele brauchen dieselbe Einbindung.
+      - /dev:/run/shb-host/dev:ro
+    device_cgroup_rules:
+      # FTDI/ttyUSB (USB300). Neue Minors können beim Einstecken vergeben werden.
+      - "c 188:* rw"

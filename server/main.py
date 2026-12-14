@@ -33,6 +33,7 @@ from .database import Database
 from .display_discovery import start_display_discovery
 from .homee_enums import ATTRIBUTE_TYPES, NODE_PROFILES
 from .modules import ModuleRegistry
+from .mqtt_portal import install_mqtt_portal
 from .runtime import Runtime
 from .push import PushService
 from .mcp_access import MCPAccess
@@ -46,7 +47,7 @@ from .setup_portal import (
 )
 
 logging.basicConfig(level=os.getenv("SHB_LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-VERSION = "0.20.26"
+VERSION = "0.20.31"
 SETUP_SESSION_COOKIE = "shb_setup_session"
 ENV_API_TOKEN = os.getenv("SHB_API_TOKEN", "").strip()
 database = Database(os.getenv("SHB_DATA_DIR", "/data"))
@@ -884,6 +885,9 @@ async def call_local_api(path, payload=None, method="POST"):
     return response.json()
 
 
+install_mqtt_portal(setup_app, call_local_api, setup_credentials_valid, setup_response)
+
+
 async def load_homee_protocol(integration_id, category="", limit=50):
     response = await call_local_api(
         f"api/v1/integrations/{integration_id}/actions/protocol_log",
@@ -1548,6 +1552,40 @@ async def integrations():
 @app.get("/api/v1/connections")
 async def connection_status():
     return {"connections": runtime.connection_status()}
+
+
+@app.get("/api/v1/mqtt")
+async def mqtt_status():
+    return runtime.mqtt.snapshot()
+
+
+@app.put("/api/v1/mqtt")
+async def configure_mqtt(payload: dict):
+    try:
+        return await runtime.mqtt.configure(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.get("/api/v1/mqtt/devices/{node_id}/discovery")
+async def mqtt_discovery(node_id: int):
+    try:
+        result = runtime.mqtt.discovery(node_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/v1/mqtt/devices/{node_id}/discovery")
+async def republish_mqtt_discovery(node_id: int, request: Request):
+    origin = request.headers.get("origin")
+    if origin and origin.lower() != f"{request.url.scheme}://{request.url.netloc}".lower():
+        raise HTTPException(status_code=403, detail="Ungültige Herkunft der Anfrage.")
+    try:
+        result = await runtime.mqtt.republish(node_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/v1/integrations/{integration_id}/state")

@@ -4,6 +4,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, call
 
 
 class DummyClient:
@@ -140,6 +141,39 @@ class HueTests(unittest.IsolatedAsyncioTestCase):
         await self.adapter.set_value(lamp["id"], brightness["id"], 61)
         self.assertEqual(("light", "light-1", {"dimming": {"brightness": 61.0}}), calls[-1])
 
+    async def test_direct_dimmer_zero_sends_off_and_retains_colour_and_level(self):
+        await self.adapter._publish_owner("device-1")
+        request = self.adapter._request = AsyncMock()
+        lamp = self.context.published[-1]
+        attrs = {item["type"]: item for item in lamp["attributes"]}
+        self.assertEqual(0, attrs[2]["minimum"])
+        await self.adapter.set_value(lamp["id"], attrs[2]["id"], 0)
+        path = "/clip/v2/resource/light/light-1"
+        request.assert_awaited_once_with("PUT", path, {"on": {"on": False}})
+        off = {a["type"]: a for a in self.context.published[-1]["attributes"]}
+        self.assertEqual(off[1]["current_value"], 0)
+        self.assertEqual(off[2]["current_value"], 45.5)
+        self.assertTrue(off[42]["color_active"])
+        await self.adapter.set_value(lamp["id"], attrs[2]["id"], 0.4)
+        self.assertEqual(request.await_args_list[-1], call("PUT", path, {
+            "on": {"on": True}, "dimming": {"brightness": 0.4}}))
+        await self.adapter._consume_sse_data('[{"type":"update","data":[{"id":"light-1",'
+                                             '"dimming":{"brightness":0},"on":{"on":false}}]}]')
+        for sample in self.context.published:
+            rgb = next(a["current_value"] for a in sample["attributes"] if a["type"] == 23)
+            self.assertEqual(rgb, attrs[23]["current_value"])
+            self.assertNotEqual(rgb, 0)
+
+    async def test_invalid_brightness_does_not_switch_lamp(self):
+        await self.adapter._publish_owner("device-1")
+        request = self.adapter._request = AsyncMock()
+        lamp = self.context.published[-1]
+        dim = next(a["id"] for a in lamp["attributes"] if a["type"] == 2)
+        for value in (-1, 101, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                await self.adapter.set_value(lamp["id"], dim, value)
+        request.assert_not_awaited()
+
     async def test_supported_effects_are_exposed_and_written_with_v2_payload(self):
         await self.adapter._publish_owner("device-1")
         calls = []
@@ -184,7 +218,7 @@ class HueTests(unittest.IsolatedAsyncioTestCase):
 
     def test_rgb_xy_conversion_stays_in_valid_ranges(self):
         x, y = MODULE._rgb_to_xy(255, 80, 20)
-        red, green, blue = MODULE._xy_to_rgb(x, y, 100)
+        red, green, blue = MODULE._xy_to_rgb(x, y)
         self.assertTrue(0 <= x <= 1 and 0 <= y <= 1)
         self.assertTrue(all(0 <= value <= 255 for value in (red, green, blue)))
 

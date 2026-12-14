@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, call
 
 
 sys.modules.setdefault("httpx", types.SimpleNamespace(AsyncClient=object, DigestAuth=object))
@@ -215,6 +216,70 @@ class ShellyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Plus Add-on · Vorlauf · Messwert", names)
         self.assertIn("Plus Add-on · Rücklauf · Messwert", names)
         self.assertIn("Plus Add-on · Drucksensor · Analogwert", names)
+
+    async def test_cover_direction_works_without_position_and_preserves_end_states(self):
+        context = FakeContext()
+        adapter = MODULE.ShellyAdapter({}, context)
+        adapter._rpc = AsyncMock()
+        status = {"pos_control": False, "current_pos": 0}
+        gateway = {"host": "cover.invalid", "info": {"id": "test"}, "status": {"cover:3": status}}
+        direction_id = None
+        for state, expected in (("open", 2), ("closed", 2), ("opening", 3), ("closing", 4), ("stopped", 2)):
+            status["state"] = state
+            await adapter._publish_gateway(gateway)
+            node = context.published[-1]
+            attrs = {a["shelly_field"]: a for a in node["attributes"]}
+            self.assertNotIn("current_pos", attrs)
+            direction = attrs["direction"]
+            direction_id = direction_id or direction["id"]
+            self.assertEqual(direction["id"], direction_id)
+            self.assertEqual(direction["shelly_component"], "cover:3")
+            self.assertEqual((direction["name"], direction["type"], direction["editable"]), ("Richtung", 135, True))
+            self.assertEqual((direction["minimum"], direction["maximum"], direction["target_value"]), (0, 2, 2))
+            self.assertEqual((direction["current_value"], direction["data"]), (expected, state))
+        for command in (0, 1.0, 2):
+            await adapter.set_value(node["id"], direction_id, command)
+        for invalid in (-1, 0.1, 3, 4, True, None, "Cover.Open", float("nan")):
+            with self.assertRaises(ValueError):
+                await adapter.set_value(node["id"], direction_id, invalid)
+        self.assertEqual(adapter._rpc.await_args_list, [
+            call("cover.invalid", method, {"id": 3}) for method in ("Cover.Open", "Cover.Close", "Cover.Stop")
+        ])
+        self.assertEqual(len(context.published), 5)
+
+    async def test_cover_missing_position_is_not_zero_and_lost_calibration_revokes_writes(self):
+        context = FakeContext()
+        adapter = MODULE.ShellyAdapter({}, context)
+        adapter._rpc = AsyncMock()
+        adapter.gateways["test"] = {"host": "cover.invalid", "info": {"id": "test"}, "status": {}}
+
+        async def update(data, method="NotifyStatus"):
+            await adapter._handle_websocket_message("test", {"method": method, "params": {"cover:1": data}})
+            return {a["shelly_field"]: a for a in context.published[-1]["attributes"]}
+
+        attrs = await update({"state": "closed", "current_pos": 0})
+        position = attrs["current_pos"]
+        self.assertEqual(position["current_value"], 0)
+        await adapter.set_value(position["node_id"], position["id"], 67)
+        for invalid in (101, -5, None, True, float("nan")):
+            with self.assertRaises(ValueError):
+                await adapter.set_value(position["node_id"], position["id"], invalid)
+        attrs = await update({"pos_control": True}, "NotifyFullStatus")
+        for value in (None, False, -1, 101, "bad"):
+            self.assertIsNone(attrs["current_pos"]["current_value"])
+            attrs = await update({"current_pos": value})
+            self.assertEqual(attrs["current_pos"]["id"], position["id"])
+            self.assertIsNone(attrs["current_pos"]["current_value"])
+            self.assertTrue(attrs["current_pos"]["value_unconfirmed"])
+        await update({"current_pos": 25})
+        attrs = await update({"pos_control": False})
+        self.assertNotIn("current_pos", attrs)
+        with self.assertRaises(ValueError):
+            await adapter.set_value(position["node_id"], position["id"], 42)
+        attrs = await update({"pos_control": True})
+        self.assertIsNone(attrs["current_pos"]["current_value"])
+        self.assertEqual(attrs["current_pos"]["id"], position["id"])
+        adapter._rpc.assert_awaited_once_with("cover.invalid", "Cover.GoToPosition", {"id": 1, "pos": 67})
 
     async def test_dynamic_component_status_is_loaded_from_get_components(self):
         context = FakeContext()

@@ -30,6 +30,7 @@ def shell(title, subtitle, body, version, active="dashboard"):
     items = [
         ("dashboard", "/setup", "Übersicht"),
         ("integrations", "/setup/integrations", "Integrationen"),
+        ("mqtt", "/setup/mqtt", "homee MQTT"),
         ("displays", "/setup/displays", "E-Paper"),
         ("automations", "/setup/automations", "Automationen"),
         ("audit", "/setup/audit", "Schaltprotokoll"),
@@ -76,7 +77,7 @@ def command_audit_page(version, events, nodes=(), filters=None):
         f'<option value="{value}" {"selected" if value == selected_kind else ""}>{label}</option>'
         for value, label in (("", "Befehle und Rückmeldungen"), ("command", "Nur Schaltbefehle"), ("state_change", "Nur Zustandsänderungen"))
     )
-    sources = sorted({"automation", "ios_app", "web_portal", "server_api", "mcp", "device_or_external", selected_source} - {""})
+    sources = sorted({"automation", "ios_app", "web_portal", "server_api", "mcp", "mqtt", "device_or_external", selected_source} - {""})
     source_options = ['<option value="">Alle Auslöser</option>'] + [
         f'<option value="{escape(value)}" {"selected" if value == selected_source else ""}>{escape(_audit_source_title(value))}</option>'
         for value in sources
@@ -111,6 +112,7 @@ def _audit_source_title(source):
         "web_portal": "Webportal",
         "server_api": "API-Client",
         "mcp": "KI / MCP",
+        "mqtt": "homee MQTT",
         "device_or_external": "Extern / Gerät",
     }.get(source, source or "Unbekannt")
 
@@ -126,6 +128,7 @@ def token_field(required, authenticated):
 def dashboard(version, module_count, integrations, node_count, displays, automation_count, port, setup_port, configured, authenticated, env_token, suggested, message="", error="", revealed_token="", restart_port=None):
     cards = [
         ("Integrationen", "homee, Modbus, go-e und weitere Verbindungen verwalten", "/setup/integrations"),
+        ("homee MQTT", "Servergeräte für homee freigeben und die Steuerung erlauben", "/setup/mqtt"),
         ("E-Paper", "Displays koppeln, Aufbau und Wertebelegung konfigurieren", "/setup/displays"),
         ("Automationen", "Serverregeln prüfen, testen und Protokoll ansehen", "/setup/automations"),
         ("Modbus-Templates", "Geräteprofile ansehen und eigene Vorlagen anlegen", "/setup/modbus"),

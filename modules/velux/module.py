@@ -88,15 +88,28 @@ class VeluxAdapter:
             raise ValueError("Das VELUX-Gerät ist nicht mehr bekannt")
         offset = int(attribute_id) - self.context.attribute_id(node_id, 0)
         if offset == 2:
-            operation = int(round(float(value)))
-            target = 0 if operation == 0 else (100 if operation == 1 else self.positions.get(node_id, 0))
+            operation = float(value)
+            if operation == 2:
+                # This adapter only writes target_position. The dashboard cache
+                # may already contain the previous target while still moving.
+                await self._authenticate()
+                status = await self._home_status()
+                module = _modules_by_id(status).get(module_id, {})
+                position = _position(module)
+                if status.get("error") is not None or position is None:
+                    raise ValueError("VELUX-Stopp nicht möglich. Die aktuelle Position ist nicht verfügbar.")
+                target = 100 - position
+            elif operation in (0, 1):
+                target = 0 if operation == 0 else 100
+            else:
+                raise ValueError("Unbekannter VELUX-Fahrbefehl")
         elif offset == 1:
             target = min(100, max(0, round(float(value))))
         else:
             raise ValueError("Dieses VELUX-Attribut ist nicht schreibbar")
         await self._set_state(module_id, 100 - target)
         self.positions[node_id] = target
-        await self._publish(node_id)
+        await self._publish(node_id, estimated=True)
         asyncio.create_task(self._delayed_poll())
 
     async def _delayed_poll(self):
@@ -143,7 +156,7 @@ class VeluxAdapter:
                 self.bridge_by_module[module_id] = bridge
             position = _position(status_by_id.get(module_id, module))
             self.positions[node_id] = 100 - (position if position is not None else 0)
-            await self._publish(node_id)
+            await self._publish(node_id, estimated=position is None)
         for node in list(self.context.nodes()):
             if int(node["id"]) not in found:
                 await self.context.remove_node(int(node["id"]))
@@ -160,13 +173,14 @@ class VeluxAdapter:
             self.positions[node_id] = 100 - position
             await self._publish(node_id)
 
-    async def _publish(self, node_id):
+    async def _publish(self, node_id, *, estimated=False):
         now = time.time()
         position = self.positions.get(node_id, 0)
         module_id = self.module_by_node[node_id]
         base = self.context.attribute_id(node_id, 0)
         await self.context.publish_node({
             "id": node_id, "integration_source": "server", "name": self.names.get(node_id, "VELUX"),
+            "state_estimated": estimated,
             "note": f"Server · VELUX · {module_id}", "state": 1, "profile": 2004, "protocol": 20,
             "image": "nodeicon_shutter", "state_changed": now,
             "attributes": [
@@ -276,10 +290,16 @@ def _modules_by_id(response):
 
 def _position(module):
     states = module.get("states") if isinstance(module.get("states"), dict) else {}
-    value = module.get("current_position", module.get("position", states.get("current_position", states.get("position"))))
+    for data in (module, states):
+        if data.get("reachable") is False or data.get("connected") is False or data.get("offline") is True:
+            return None
+    value = module.get("current_position", states.get("current_position", module.get("position", states.get("position"))))
+    if isinstance(value, bool):
+        return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if 0 <= number <= 100 else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

@@ -1,6 +1,7 @@
 import importlib.util
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 
 MODULE_PATH = Path(__file__).parents[1] / "modules" / "velux" / "module.py"
@@ -88,13 +89,38 @@ class VeluxTests(unittest.IsolatedAsyncioTestCase):
             calls.append((module_id, velux_position))
 
         self.adapter._set_state = set_state
+        self.adapter._authenticate = AsyncMock()
+        self.adapter._home_status = AsyncMock(return_value={
+            "modules": [{"id": "blind-1", "states": {"current_position": 58}, "target_position": 0}],
+        })
         self.adapter._delayed_poll = lambda: _done()
         base = self.context.attribute_id(node_id, 0)
         await self.adapter.set_value(node_id, base + 2, 0)
         await self.adapter.set_value(node_id, base + 2, 1)
-        self.adapter.positions[node_id] = 42
+        self.assertEqual(self.adapter.positions[node_id], 100)
         await self.adapter.set_value(node_id, base + 2, 2)
+        self.adapter._home_status.assert_awaited_once()
         self.assertEqual([("blind-1", 100), ("blind-1", 0), ("blind-1", 58)], calls)
+        self.assertTrue(self.context.published[-1]["state_estimated"])
+
+    async def test_stop_never_sends_cached_target_when_position_unavailable(self):
+        node_id = self.context.stable_node_id("blind-1")
+        self.adapter.module_by_node[node_id] = "blind-1"
+        self.adapter.positions[node_id] = 0
+        self.adapter._authenticate = AsyncMock()
+        self.adapter._set_state = AsyncMock()
+        for state in ({"target_position": 100}, {"current_position": None},
+                      {"current_position": 20, "reachable": False},
+                      {"current_position": True}, {"position": "nan"},
+                      {"position": 101}, {"position": -1}):
+            with self.subTest(state=state):
+                self.adapter._home_status = AsyncMock(return_value={
+                    "modules": [{"id": "blind-1", **state}, {"id": "other", "current_position": 36}],
+                })
+                with self.assertRaisesRegex(ValueError, "aktuelle Position"):
+                    await self.adapter.set_value(node_id, self.context.attribute_id(node_id, 2), 2)
+        self.adapter._set_state.assert_not_awaited()
+        self.assertFalse(self.context.published)
 
 
 async def _done():

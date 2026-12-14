@@ -17,10 +17,7 @@ services:
       - ./data:/data
       - ./modules:/app/modules:ro
       - ./secrets:/run/secrets:ro
-    devices:
-      # Optionaler EnOcean USB300. Ohne ENOCEAN_DEVICE bleibt der neutrale
-      # Platzhalter aktiv, damit reine Z-Wave-Installationen ebenfalls starten.
-      - ${ENOCEAN_DEVICE:-/dev/null}:/dev/enocean
+    # Optionaler EnOcean USB300: siehe docker-compose.enocean.yml.
 
   zwave-js-ui:
     image: zwavejs/zwave-js-ui:11

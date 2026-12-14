@@ -2,8 +2,10 @@ import asyncio
 import hashlib
 import logging
 import time
+from contextlib import ExitStack, contextmanager
 
 from .modules import ModuleContext
+from .mqtt_bridge import MQTTBridge
 
 log = logging.getLogger("smarthomeboard.runtime")
 
@@ -20,14 +22,17 @@ class Runtime:
         self.automation_engine = None
         self.pending_commands = {}
         self.connections = {}
+        self.mqtt = MQTTBridge(self)
 
     async def start(self):
         self.registry.load()
         for instance in self.database.integrations():
             if instance["enabled"]:
                 await self.start_instance(instance)
+        self.mqtt.start()
 
     async def shutdown(self):
+        await self.mqtt.stop()
         self.pending_restarts.clear()
         tasks = list(self.restart_tasks.values())
         for task in tasks:
@@ -100,11 +105,13 @@ class Runtime:
                 except Exception:
                     log.exception("Fehlgeschlagene Integration %s konnte nicht sauber geschlossen werden", instance["name"])
             self.clear_connections(instance["id"])
+            self.mqtt.adapter_stopped(instance["id"])
             self.database.set_integration_state(instance["id"], "Fehler", str(error), 0)
             log.exception("Integration %s konnte nicht gestartet werden", instance["name"])
 
     async def stop_instance(self, integration_id, remove_nodes=True):
         adapter = self.adapters.pop(integration_id, None)
+        self.mqtt.adapter_stopped(integration_id)
         if adapter:
             try:
                 await adapter.stop()
@@ -197,6 +204,11 @@ class Runtime:
         self._add_last_values(previous, node)
         self._record_observed_control_changes(previous, node)
         self.database.save_node(integration_id, node)
+        # A registered EnOcean RPS transmitter can accept commands immediately
+        # but has no receiver to confirm state. The bridge suppresses estimates.
+        transmitter = node.get("integration_module") == "enocean" and node.get("command_only") is True
+        if integration_id in self.adapters and (not node.get("state_estimated") or transmitter):
+            self.mqtt.observed(node["id"], integration_id)
         count = len(self.database.nodes_for_integration(integration_id))
         if current:
             self.database.set_integration_state(integration_id, "Verbunden", None, count)
@@ -223,6 +235,7 @@ class Runtime:
         self.database.set_setting("node_custom_names", custom_names)
         node["name"] = normalized_name
         self.database.save_node(integration_id, node)
+        self.mqtt.changed(node["id"])
         self.sequence += 1
         self.database.set_setting("sequence", self.sequence)
         await self.broadcast({"type": "node", "sequence": self.sequence, "node": node})
@@ -250,6 +263,7 @@ class Runtime:
         self.database.set_setting("dashboard_device_enabled", settings)
         node["dashboard_enabled"] = bool(enabled)
         self.database.save_node(str(node.get("integration_id", "")), node)
+        self.mqtt.changed(node["id"])
         self.sequence += 1
         self.database.set_setting("sequence", self.sequence)
         await self.broadcast_snapshot()
@@ -266,6 +280,7 @@ class Runtime:
             raise ValueError("Diese Integration unterstützt das dauerhafte Löschen einzelner Geräte nicht")
         await handler(int(node_id))
         self.database.remove_node(integration_id, int(node_id))
+        self.mqtt.removed(int(node_id), integration_id)
         for setting_name in ("dashboard_device_enabled", "node_custom_names"):
             values = self.database.setting(setting_name, {}) or {}
             values.pop(str(int(node_id)), None)
@@ -275,7 +290,7 @@ class Runtime:
         await self.broadcast_snapshot()
         return {"ok": True}
 
-    async def set_value(self, node_id, attribute_id, value, source="server_api", source_detail="", client_id="", metadata=None):
+    def _command_target(self, node_id):
         node = self.database.node(int(node_id))
         if not node:
             raise KeyError("Servergerät wurde nicht gefunden")
@@ -283,6 +298,42 @@ class Runtime:
         adapter = self.adapters.get(integration_id)
         if not adapter:
             raise KeyError("Gerät gehört zu keiner aktiven Serverintegration")
+        return node, adapter
+
+    async def set_value(self, node_id, attribute_id, value, source="server_api", source_detail="", client_id="", metadata=None):
+        node, adapter = self._command_target(node_id)
+        with self._track_command(node, attribute_id, value, source, source_detail, client_id, metadata):
+            await adapter.set_value(node_id, attribute_id, value)
+
+    async def try_set_light_values(self, node_id, writes, *, source, source_detail, client_id, metadata):
+        """Use an adapter's single-request light operation when installed."""
+        node, adapter = self._command_target(node_id)
+        if not callable(getattr(type(adapter), "set_light_values", None)):
+            return False
+        # An already lit Hue lamp needs no second ON when adjusting brightness.
+        # Keep ON for an unconfirmed state or an OFF still awaiting feedback.
+        if len(writes) > 1:
+            attributes = {a["id"]: a for a in node["attributes"]}
+            selected = []
+            for attr_id, value in writes:
+                attr = attributes[attr_id]
+                pending = self.pending_commands.get((node_id, attr_id))
+                if (attr.get("type") == 1 and value == 1 and attr.get("current_value") == 1
+                        and not node.get("state_estimated") and not attr.get("value_unconfirmed")
+                        and not (pending and pending["requested_value"] == 0)):
+                    continue
+                selected.append((attr_id, value))
+            writes = selected
+        with ExitStack() as stack:
+            for attr_id, value in writes:
+                stack.enter_context(self._track_command(node, attr_id, value, source, source_detail, client_id, metadata))
+            await adapter.set_light_values(node_id, writes)
+        return True
+
+    @contextmanager
+    def _track_command(self, node, attribute_id, value, source, source_detail, client_id, metadata):
+        node_id = node["id"]
+        integration_id = str(node.get("integration_id", ""))
         attribute = next((item for item in node.get("attributes", []) if int(item.get("id", 0)) == int(attribute_id)), None)
         if not attribute:
             raise KeyError("Geräteattribut wurde nicht gefunden")
@@ -297,13 +348,20 @@ class Runtime:
         }
         audit_id = self.database.add_command_audit(audit)
         key = (int(node_id), int(attribute_id))
-        self.pending_commands[key] = {**audit, "audit_id": audit_id, "expires_at": time.monotonic() + 15}
+        record = {**audit, "audit_id": audit_id, "expires_at": time.monotonic() + 15}
+        self.pending_commands[key] = record
         try:
-            await adapter.set_value(node_id, attribute_id, value)
-            if key in self.pending_commands:
+            yield
+            if self.pending_commands.get(key) is record:
                 self.database.update_command_audit(audit_id, "sent")
+        except asyncio.CancelledError:
+            if self.pending_commands.get(key) is record:
+                self.pending_commands.pop(key)
+            self.database.update_command_audit(audit_id, "uncertain", "Befehl abgebrochen, Ausführung unbestätigt")
+            raise
         except Exception as error:
-            self.pending_commands.pop(key, None)
+            if self.pending_commands.get(key) is record:
+                self.pending_commands.pop(key)
             self.database.update_command_audit(audit_id, "failed", str(error))
             raise
 

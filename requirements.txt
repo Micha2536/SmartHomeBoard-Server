@@ -13,3 +13,5 @@ soco==0.31.0
 gTTS==2.5.4
 mutagen==1.48.1
 mcp==1.30.0
+aiomqtt==2.5.0
+paho-mqtt==2.1.0

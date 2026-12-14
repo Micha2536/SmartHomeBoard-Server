@@ -21,7 +21,7 @@ def manifest():
     return {
         "id": "philips_hue",
         "name": "Philips Hue Bridge",
-        "version": "1.0.0",
+        "version": "1.0.1",
         "icon": "lightbulb.2",
         "description": (
             "Lokale Philips-Hue-API v2 mit Link-Button-Anmeldung. Lampen, Räume und Sensoren "
@@ -112,7 +112,7 @@ class HueAdapter:
             return {"status": "refreshed", "devices": count}
         raise ValueError("Unbekannte Hue-Aktion")
 
-    async def set_value(self, node_id, attribute_id, value):
+    def _control_body(self, node_id, attribute_id, value):
         control = self.controls.get(int(attribute_id))
         if not control or int(node_id) != control["node_id"]:
             raise ValueError("Dieses Hue-Attribut ist nicht schreibbar")
@@ -120,7 +120,12 @@ class HueAdapter:
         if field == "on":
             body = {"on": {"on": float(value) >= 0.5}}
         elif field == "brightness":
-            body = {"dimming": {"brightness": max(0.0, min(100.0, float(value)))}}
+            level = float(value)
+            if not math.isfinite(level) or not 0 <= level <= 100:
+                raise ValueError("Die Hue-Helligkeit muss zwischen 0 und 100 % liegen")
+            # CLIP v2 maps brightness=0 to the minimum light output. Only
+            # on=false switches off and preserves the previous dim level.
+            body = {"on": {"on": False}} if level == 0 else {"dimming": {"brightness": level}}
         elif field == "color_temperature":
             kelvin = max(control["minimum"], min(control["maximum"], float(value)))
             body = {"color_temperature": {"mirek": round(1_000_000 / kelvin)}}
@@ -136,14 +141,51 @@ class HueAdapter:
                     else {"effects": {"effect": effect}})
         elif field == "identify":
             if float(value) < 0.5:
-                return
+                return control, None
             body = {"identify": {"action": "identify"}}
         else:
             raise ValueError("Dieses Hue-Attribut ist nicht schreibbar")
+        return control, body
+
+    async def set_light_values(self, node_id, writes):
+        """One MQTT light command maps to exactly one Hue resource update."""
+        target = None
+        body = {}
+        for attribute_id, value in writes:
+            control, part = self._control_body(node_id, attribute_id, value)
+            resource = (control["type"], control["resource_id"])
+            if (resource[0] not in ("light", "grouped_light")
+                    or control["field"] not in ("on", "brightness", "color", "color_temperature")
+                    or (target is not None and resource != target)
+                    or body.keys() & part.keys()):
+                raise ValueError("Ungültige Kombination von Hue-Lichtattributen")
+            target = resource
+            body.update(part)
+        if target is None or ("color" in body and "color_temperature" in body):
+            raise ValueError("Ungültiger Hue-Lichtbefehl")
+        # A PUT acknowledges receipt, not the physical dim level. Leave the
+        # resource cache to Hue events and refreshes, including during the PUT.
+        await self._put_resource(*target, body)
+
+    async def set_value(self, node_id, attribute_id, value):
+        control, body = self._control_body(node_id, attribute_id, value)
+        if body is None:
+            return
+        field = control["field"]
+        current = self.resources.get(control["resource_id"], {})
+        if field == "brightness" and "dimming" in body:
+            if (current.get("on") or {}).get("on") is False:
+                body["on"] = {"on": True}
         await self._put_resource(control["type"], control["resource_id"], body)
-        resource = self.resources.get(control["resource_id"], {})
+        resource = self.resources.get(control["resource_id"])
+        # SSE and refresh replace the affected dictionaries. Never overwrite
+        # newer feedback with an estimate when a PUT returns late.
+        if resource is None or any(resource.get(key) is not current.get(key) for key in body):
+            return
+        if field in ("color", "color_temperature") and resource.get("color_temperature"):
+            body = _deep_merge(body, {"color_temperature": {"mirek_valid": field == "color_temperature"}})
         self.resources[control["resource_id"]] = _deep_merge(resource, body)
-        await self._publish_owner(control["owner_id"])
+        await self._publish_owner(control["owner_id"], estimated=True)
 
     def _start_background_tasks(self):
         if not self.event_task or self.event_task.done():
@@ -291,7 +333,7 @@ class HueAdapter:
         for owner_id in sorted(self.owner_resources):
             await self._publish_owner(owner_id)
 
-    async def _publish_owner(self, owner_id):
+    async def _publish_owner(self, owner_id, *, estimated=False):
         owner = self.resources.get(owner_id)
         resource_ids = self.owner_resources.get(owner_id, [])
         if not owner or not resource_ids:
@@ -332,6 +374,7 @@ class HueAdapter:
         )
         await self.context.publish_node({
             "id": node_id, "integration_source": "server", "name": name,
+            "state_estimated": estimated,
             "note": f"Server · Philips Hue · {model}", "state": 1, "profile": 0, "protocol": 20,
             "image": image, "state_changed": time.time(), "attributes": attributes,
         })
@@ -371,17 +414,22 @@ class HueAdapter:
             color_temperature = resource.get("color_temperature") if isinstance(resource.get("color_temperature"), dict) else {}
             mirek = color_temperature.get("mirek")
             schema = color_temperature.get("mirek_schema") if isinstance(color_temperature.get("mirek_schema"), dict) else {}
-            if mirek:
+            # A Hue RGB lamp keeps its CT capability even while mirek is null.
+            if mirek or schema:
                 min_mirek = float(schema.get("mirek_minimum") or 153)
                 max_mirek = float(schema.get("mirek_maximum") or 500)
                 minimum, maximum = round(1_000_000 / max_mirek), round(1_000_000 / min_mirek)
-                add("color_temperature", 42, "Farbtemperatur", round(1_000_000 / float(mirek)), "K",
+                kelvin = round(1_000_000 / float(mirek)) if mirek else None
+                add("color_temperature", 42, "Farbtemperatur", kelvin, "K",
                     True, minimum, maximum, 50)
+                result[-1]["color_active"] = bool(mirek and color_temperature.get("mirek_valid", True))
             color = resource.get("color") if isinstance(resource.get("color"), dict) else {}
             xy = color.get("xy") if isinstance(color.get("xy"), dict) else {}
             if xy.get("x") is not None and xy.get("y") is not None:
-                red, green, blue = _xy_to_rgb(float(xy["x"]), float(xy["y"]), float(dimming.get("brightness", 100)))
-                add("color", 23, "Farbe", (red << 16) | (green << 8) | blue, editable=True,
+                x, y = float(xy["x"]), float(xy["y"])
+                # Hue xy is chromaticity. SHB and MQTT both carry brightness
+                # separately, so a dim-only update must not change RGB.
+                add("color", 23, "Farbe", _packed_rgb(x, y), editable=True,
                     minimum=0, maximum=0xFFFFFF, step=1)
             effects_v2 = resource.get("effects_v2") if isinstance(resource.get("effects_v2"), dict) else {}
             effect_action = effects_v2.get("action") if isinstance(effects_v2.get("action"), dict) else {}
@@ -533,6 +581,11 @@ def _decimal_to_rgb(value):
     return (packed >> 16) & 255, (packed >> 8) & 255, packed & 255
 
 
+def _packed_rgb(x, y):
+    red, green, blue = _xy_to_rgb(x, y)
+    return (red << 16) | (green << 8) | blue
+
+
 def _rgb_to_xy(red, green, blue):
     def linear(channel):
         value = channel / 255.0
@@ -545,15 +598,14 @@ def _rgb_to_xy(red, green, blue):
     return (round(x_value / total, 6), round(y_value / total, 6)) if total else (0.0, 0.0)
 
 
-def _xy_to_rgb(x, y, brightness=100):
+def _xy_to_rgb(x, y):
     if y <= 0:
         return 0, 0, 0
-    luminance = max(0.0, min(1.0, brightness / 100.0))
-    x_value = luminance / y * x
-    z_value = luminance / y * (1 - x - y)
-    red = x_value * 1.656492 - luminance * 0.354851 - z_value * 0.255038
-    green = -x_value * 0.707196 + luminance * 1.655397 + z_value * 0.036152
-    blue = x_value * 0.051713 - luminance * 0.121364 + z_value * 1.011530
+    x_value = x / y
+    z_value = (1 - x - y) / y
+    red = x_value * 1.656492 - 0.354851 - z_value * 0.255038
+    green = -x_value * 0.707196 + 1.655397 + z_value * 0.036152
+    blue = x_value * 0.051713 - 0.121364 + z_value * 1.011530
     maximum = max(red, green, blue, 1.0)
     values = [max(0.0, channel / maximum) for channel in (red, green, blue)]
     values = [12.92 * channel if channel <= 0.0031308 else 1.055 * channel ** (1 / 2.4) - 0.055 for channel in values]

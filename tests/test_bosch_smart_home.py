@@ -194,8 +194,29 @@ class BoschSmartHomeModuleTests(unittest.IsolatedAsyncioTestCase):
 
     def test_shutter_fraction_is_displayed_and_written_as_percent(self):
         descriptor = MODULE._descriptor("ShutterControl", "level", 0.42)
-        self.assertEqual((42.0, None), MODULE._display_value(0.42, descriptor))
+        for value in (0.42, "0.420"):
+            self.assertEqual((42.0, None), MODULE._display_value(value, descriptor))
+        for invalid in ("unknown", "", None, True, "NaN", "inf", -1, 1.1):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(MODULE._display_value(invalid, descriptor)[0])
         self.assertEqual(0.75, MODULE._control_value("fraction_percent", 75))
+
+    async def test_shutter_feedback_and_position_write_are_independent(self):
+        service = FakeService("ShutterControl", {"level": "0.420", "operationState": "CLOSING"})
+        device = SimpleNamespace(id="device-1", name="Rollo", room_id=None, device_model="Shutter",
+                                 status="AVAILABLE", device_services=[service])
+        self.adapter.session = FakeSession(device)
+        node = self.adapter._node(device)
+        position, movement = node["attributes"]
+        self.assertEqual((15, 42), (position["type"], position["current_value"]))
+        self.assertEqual((135, 4, "Schließt"), (movement["type"], movement["current_value"], movement["data"]))
+        self.assertFalse(movement["editable"])
+        await self.adapter.set_value(node["id"], position["id"], 77)
+        self.assertEqual(service.writes, [("level", 0.77)])
+        self.assertEqual(77, self.context.published[-1]["attributes"][0]["current_value"])
+        for state, expected in (("OPENING", 3), ("STOPPED", 2), ("MOVING", None), ("CALIBRATING", None)):
+            service.state["operationState"] = state
+            self.assertEqual(self.adapter._node(device)["attributes"][1]["current_value"], expected)
 
     def test_operation_mode_is_a_writable_translated_choice(self):
         descriptor = MODULE._descriptor("RoomClimateControl", "operationMode", "AUTOMATIC")

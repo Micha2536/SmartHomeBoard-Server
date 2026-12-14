@@ -49,6 +49,8 @@ class ModuleContext:
 
     async def set_status(self, status, error=None):
         self.runtime.database.set_integration_state(self.integration_id, status, error)
+        if status in {"Nicht erreichbar", "Verbindung unterbrochen", "Kopplung erforderlich"}:
+            self.runtime.mqtt.adapter_stopped(self.integration_id)
         await self.runtime.broadcast({"type": "integration", "integration_id": self.integration_id, "status": status, "error": error})
 
     def report_connection(self, connection_id, **values):
@@ -91,6 +93,7 @@ class ModuleContext:
 
     async def remove_node(self, node_id):
         self.runtime.database.remove_node(self.integration_id, node_id)
+        self.runtime.mqtt.removed(node_id, self.integration_id)
         await self.runtime.broadcast_snapshot()
 
     @staticmethod
